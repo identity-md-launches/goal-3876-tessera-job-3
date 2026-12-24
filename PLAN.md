@@ -81,7 +81,7 @@ export function checkRecordSize(record: unknown, limits: Limits): number;
 
 | Limit | Default | Meaning |
 |---|---|---|
-| `maxRequestBytes` | 1 048 576 | UTF-8 bytes of the RFC 8785 form of the whole write request; also the longest archive line accepted on import |
+| `maxRequestBytes` | 1 048 576 | UTF-8 bytes of the RFC 8785 form of the whole write request |
 | `maxRecordsPerOperation` | 1 000 | records in one write; also the most `expectedHeads` entries |
 | `maxRecordBytes` | 65 536 | UTF-8 bytes of one record's RFC 8785 form, as stored |
 | `maxDepth` | 64 | array/object nesting; the top-level value is depth 1 |
@@ -100,6 +100,8 @@ export function checkRecordSize(record: unknown, limits: Limits): number;
   maxRequestBytes, maxDepth)`; then `checkRecordSize` per record.
 - `limit-exceeded` details: `{ limit: LimitName, max: number, actual: number }`,
   where `actual` is `max + 1` when the walk stopped early.
+- Import applies the same limits: see archive. An archive line may be longer than
+  `maxRequestBytes`; its cap is `maxArchiveLineBytes(limits)` from `contracts.ts`.
 - `resolveLimits` rejects unknown keys and values that are not positive safe integers
   (RangeError) and returns a frozen object.
 
@@ -111,12 +113,14 @@ export function createAuthorizer(grants: Grants): Authorizer;
 
 - Capability shape: `{ id, actorId, actions, recordTypes, subjects?, notBefore?, expiresAt? }`
   (see `Capability`). `createAuthorizer` validates every grant (patterns,
-  nonempty duplicate-free `actions`/`recordTypes`/`subjects`, known actions and
+  nonempty duplicate-free `actions`/`recordTypes`/`subjects`, at most
+  `MAX_CAPABILITY_SUBJECTS` subjects, known actions and
   record types, ISO instants, `notBefore < expiresAt`, unique ids), deep-freezes
   a copy and throws `TypeError` otherwise. An empty grant list is valid and denies everything.
 - `authorize` is pure, synchronous and never throws. Checks in this order, first
   failure wins: actor is an object with a valid `id` (`no-actor`); capability
-  present (`no-capability`); capability well-formed (`malformed`); a grant with
+  present (`no-capability`); capability well-formed (`malformed`; check list
+  lengths before walking a list, and unknown keys are malformed); a grant with
   the same `id` exists **and** `canonicalize(grant) === canonicalize(capability)`
   (`unknown-capability`: a forged or edited capability is unknown);
   `capability.actorId === actor.id` (`actor-mismatch`); action in `actions`
@@ -157,6 +161,7 @@ export function createMemoryStore(): Store;
   append/read round-trip, head movement, contiguous sequences, rollback on throw
   (nothing visible), integrity rejections, snapshot consistency during a concurrent
   commit, serialization of two concurrent transacts (no lost update), paging, close,
+  opaque artifactIds (`"__proto__"`, U+0000, non-BMP text, 10 000 characters),
   and with `reopen` that everything survives a restart and a rolled-back transaction
   stays absent. `test/persistence-memory.test.mjs` runs it on the memory store.
 
@@ -178,10 +183,14 @@ Other files under `src/persistence/postgres/` (e.g. `migrations.ts`, `sql.ts`) a
 - Schema (migration 1, plain DDL only, every name prefixed `tessera_`):
   - `tessera_schema_migrations(version integer PRIMARY KEY, name text NOT NULL, sha256 text NOT NULL)`
   - `tessera_lock(id integer PRIMARY KEY CHECK (id = 1))` with its single row
-  - `tessera_revisions(sequence bigint PRIMARY KEY, revision_id text NOT NULL UNIQUE, subject_id text NOT NULL, record_type text NOT NULL, previous_revision_id text, operation_ref text NOT NULL, sha256 text NOT NULL, canonical text NOT NULL)`
-  - `tessera_heads(subject_id text PRIMARY KEY, record_type text NOT NULL, revision_id text NOT NULL REFERENCES tessera_revisions(revision_id), sequence bigint NOT NULL)`
+  - `tessera_revisions(sequence bigint PRIMARY KEY, revision_id text NOT NULL UNIQUE, subject_key text NOT NULL, record_type text NOT NULL, previous_revision_id text, operation_ref text NOT NULL, sha256 text NOT NULL, canonical text NOT NULL)`
+  - `tessera_heads(subject_key text PRIMARY KEY, subject_id text NOT NULL, record_type text NOT NULL, revision_id text NOT NULL REFERENCES tessera_revisions(revision_id), sequence bigint NOT NULL)`
   - `tessera_operations(sequence bigint PRIMARY KEY, operation_ref text NOT NULL UNIQUE, canonical text NOT NULL)` (the receipt as JCS text)
   - `tessera_events(sequence bigint PRIMARY KEY, operation_ref text NOT NULL, canonical text NOT NULL)` (the event as JCS text)
+  - `subject_key = canonicalDigest(subjectId)` is the lookup key and `subject_id`
+    holds `canonicalize(subjectId)`, decoded on read. An artifactId is opaque text
+    that PostgreSQL cannot take raw: `text` refuses U+0000 and a btree entry
+    over about 2.7 kB fails. A revision's subject id is read from its record.
   - Records, receipts and events are stored as `text` holding JCS, never `jsonb`
     (jsonb reorders keys and rewrites numbers, breaking byte-exact export).
   No triggers, functions, procedures, rules or sequences: business rules live in
@@ -201,6 +210,7 @@ Other files under `src/persistence/postgres/` (e.g. `migrations.ts`, `sql.ts`) a
   Both verified on PGlite in this plan's probe.
 - `bigint` columns may arrive as number (PGlite) or string (node-postgres): convert
   with `Number` and require a safe integer.
+- Every query passes values as parameters, never by building SQL text.
 - Tests (`test/persistence-postgres.test.mjs`): the conformance suite on PGlite
   in-memory and on a temp directory with `reopen`; migration idempotence and
   checksum mismatch; rollback leaves no rows; restart keeps records, heads, ledger
@@ -226,8 +236,9 @@ first failure returns that result and writes nothing:
    `details.issues` (paths prefixed `/records/<i>`). Then: no two records share a
    subject or revisionId; `expectedHeads` keys equal exactly the set of subjects;
    for `records.create` every expected head is `null` and `previousRevisionOf(record)`
-   is null; for `records.revise` every expected head is a revision id and, for
-   non-change records, equals `previousRevisionOf(record)` → `invalid-request`.
+   is null; for `records.revise` every expected head is a revision id and equals
+   `previousRevisionOf(record)` → `invalid-request`. A Change Record has no
+   predecessor, so it can be created but never revised, as in Job 2.
    Relationship validation across stored records (`validateRecordSet`) is not run
    on writes: it is unbounded over the store and the store keeps records as given.
 5. Authorization: `authorizer.authorize({ actor, capability, action:
@@ -236,14 +247,20 @@ first failure returns that result and writes nothing:
 6. Digest: `requestDigest(actor.id, normalized)` where `normalized` is the request
    with `evidenceRef` set to `null` when absent, and the digest is
    `canonicalDigest({ actorId, request: normalized })`. Record order matters.
+   `expectedHeads` is caller data keyed by opaque ids: read it with `Object.hasOwn`
+   and pass it on whole, since copying it key by key loses a `"__proto__"` entry.
+   Work from one private copy (`JSON.parse(canonicalize(request))`, made after
+   step 2) so a caller cannot change the request while it is in flight.
 7. In-process dedupe: if the same ref is in flight here, same digest → `pending`
    (`in-progress`), different digest → `conflict` (`operation-ref-reused`).
 8. `store.transact`, all inside one transaction:
    ledger has the ref → same digest: `succeeded` with `replayed: true` and the stored
    receipt; different digest: `conflict` (`operation-ref-reused`). Otherwise
    `existingRevisions` of the batch non-empty → `conflict` (`revision-exists`);
-   `heads(subjects)` differs from `expectedHeads` for any subject → `conflict`
-   (`stale-revision`, details `{ subjectId, expected, actual }`). Otherwise append
+   `heads(subjects)` differs from `expectedHeads` for any subject, or the head has
+   another `recordType` than the record → `conflict` (`stale-revision`, details
+   `{ index, expected, actual }`: revision ids and the record's position, since an
+   artifactId may be long or sensitive text). Otherwise append
    revisions (sequence = counts + 1..), events (one per revision, `type =
    HISTORY_EVENT_TYPE[type]`, `at = committedAt`, `outcome: "succeeded"`), then the
    ledger entry; return `succeeded`, `replayed: false`. Conflicts are returned
@@ -285,24 +302,30 @@ export function readArchiveDir(dir: string): Promise<Archive>;
 - `exportArchive(actor, capability)`: authorize `archive.export` (no targets), then
   one `store.read` snapshot paged with `MAX_PAGE`.
 - `readArchive`: verify manifest format/version/file list, each file's bytes, line
-  count and sha256, every line ≤ `maxRequestBytes` and canonical (`parseCanonical`),
+  count and sha256, every line ≤ `maxArchiveLineBytes(limits)` (checked before it is
+  parsed) and canonical (`parseCanonical`), `checkRecordSize` per record, at most
+  `maxRecordsPerOperation` revisions per ledger row,
   rows' shapes, contiguous sequences from 1, `sha256 = canonicalDigest(record)`,
   each record valid (`validateCanonicalRecord`), `subjectIdOf`/`previousRevisionOf`
-  consistent with the row, a non-change revision's `previousRevisionId` equal to the
-  subject's head at that point, events and ledger rows naming stored revisions,
-  counts matching. Any failure: `PersistenceError("archive-invalid")`. Needs no
+  consistent with the row, `previousRevisionId` equal to the subject's head just
+  before the row (null for its first, so a Change Record appears once) and that
+  head of the same `recordType`, events and ledger rows naming stored revisions,
+  counts matching. A broken limit: `PersistenceError("limit-exceeded")`; any other
+  failure: `PersistenceError("archive-invalid")`. Needs no
   database: tests call it with no store at all.
 - `importArchive(actor, capability, archive)`: authorize `archive.import`, then
   `readArchive`, then one `transact`: `counts()` all zero or `conflict`
   (`store-not-empty`), append revisions, events and ledger rows exactly as read.
   Import appends no history of its own, so `export(import(a)) === a` byte for byte.
 - `writeArchiveDir` refuses a non-empty directory; `readArchiveDir` reads exactly
-  the four files.
+  the four files and decodes them with `new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })`,
+  so invalid bytes and an added BOM are rejected rather than silently repaired.
 - Tests (`test/persistence-archive.test.mjs`): round-trip byte-for-byte on memory
   and PGlite, cross-store (memory → PGlite → memory), import into non-empty store
   refused with no change, every tamper (byte flip, reordered line, missing file,
   wrong count, non-canonical line, gap in sequence) rejected, Unicode and number
-  edge-case records survive, denied export/import.
+  edge-case records survive, denied export/import, a store filled right up to small
+  configured limits exports and re-imports under the same limits.
 
 ### integrate — `src/persistence/index.ts`, `test/persistence-integration.test.mjs`, `review/integration.md`
 
@@ -335,10 +358,20 @@ file is missing, not a regular file, empty or outside the repository, and
 otherwise runs `node tools/assemble.mjs <fresh dir> --check` and exits with its
 status. The fresh directory is `mkdtemp` under `test/scratch/gate/` (override with
 `TESSERA_GATE_DIR`); the Node 24.21.0 / npm 11.19.0 runtime is cached in
-`test/scratch/gate/runtime/` and reused. A passing run deletes its checkout unless
-`TESSERA_GATE_KEEP=1`; a failing run keeps it. `TESSERA_GATE_TESTS="test/a.test.mjs ..."`
-limits the suites for local iteration only; target checks run every suite.
-A full run takes about 75 s after the runtime is cached.
+`test/scratch/gate/runtime/` and reused.
+
+- Only the downloads before the check are retried (three attempts). A check that
+  has started is never retried: a failing test fails the gate.
+- Variables that change a nested Git or Node run (`GIT_DIR`, `NODE_OPTIONS`,
+  `NODE_TEST_CONTEXT` and similar) are dropped, and temporary files go under the
+  scratch directory.
+- The console shows progress and, on failure, each failure in full and then its
+  name, with machine paths replaced by `<repo>`, `<gate>`, `<tmp>` and `<home>`. A failing run
+  keeps its checkout and a `.log` with the complete output; a passing one keeps
+  them only with `TESSERA_GATE_KEEP=1`.
+- `TESSERA_GATE_TESTS="test/a.test.mjs ..."` limits the suites for local iteration
+  only; target checks run every suite. A full run takes two to four minutes on two
+  cores, a single suite about 30 seconds.
 
 ## Known gaps left to later targets or jobs
 
@@ -347,4 +380,6 @@ A full run takes about 75 s after the runtime is cached.
 - Grants are host configuration, not stored or exported; no login, sessions or IdP.
 - Archives are held in memory as strings; very large stores need a streaming
   export later (pages of `MAX_PAGE` already bound each store read).
+- Writes do not resolve references between records, so a stored set can still fail
+  Job 2's `validateRecordSet` (dangling references, an artifactId equal to a revision id).
 - Model/file intake limits belong to a later job.

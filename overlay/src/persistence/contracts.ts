@@ -40,7 +40,13 @@ export type EvidenceRef = string;
 export const EVIDENCE_REF_MAX_LENGTH = 512;
 export const EVIDENCE_REF_PATTERN = /^[A-Za-z][A-Za-z0-9+.-]*:[\x21-\x7e]+$/;
 
-/** The subject identity of a record: its type-specific id field (modelId, sourceId, changeId...). */
+/**
+ * The subject identity of a record: its type-specific id field (modelId, sourceId, changeId...).
+ * One subject id names one subject across all record types, as in Job 2's record sets.
+ * An artifactId is opaque text of any content and length up to the record limits
+ * ("__proto__", U+0000 and another type's id included), so never use a subject id
+ * as a plain-object key without Object.hasOwn, or as a raw SQL value or index key.
+ */
 export type SubjectId = string;
 
 /** The property holding each record type's subject id. Mirrors Job 2's record-set rules. */
@@ -63,7 +69,7 @@ export function subjectIdOf(record: CanonicalRecord): SubjectId {
   return (record as unknown as Record<string, string>)[SUBJECT_FIELDS[record.recordType]];
 }
 
-/** A record's predecessor revision, or null. Change Records have no predecessor field. */
+/** A record's predecessor revision, or null. A Change Record has none and cannot be revised. */
 export function previousRevisionOf(record: CanonicalRecord): RevisionId | null {
   return record.recordType === "change" ? null : record.previousRevisionId ?? null;
 }
@@ -161,7 +167,7 @@ export class PersistenceError extends Error {
  * RFC 8785 form. Every limit is checked before work that grows with the input.
  */
 export interface Limits {
-  /** Whole write request, and each archive line on import. */
+  /** Whole write request. */
   readonly maxRequestBytes: number;
   /** Records in one write request; also bounds expectedHeads entries. */
   readonly maxRecordsPerOperation: number;
@@ -169,6 +175,18 @@ export interface Limits {
   readonly maxRecordBytes: number;
   /** Nesting depth of arrays and objects; the top-level value has depth 1. */
   readonly maxDepth: number;
+}
+
+/** Room for the fixed-size members a stored row adds to the request data it repeats. */
+export const ARCHIVE_LINE_OVERHEAD = 4096;
+
+/**
+ * The longest archive line, in UTF-8 bytes without its newline, that import parses.
+ * A ledger line repeats less than its request; a revision line holds the record and,
+ * once more, its subject id. So every row written under these limits fits.
+ */
+export function maxArchiveLineBytes(limits: Limits): number {
+  return Math.max(limits.maxRequestBytes, 2 * limits.maxRecordBytes) + ARCHIVE_LINE_OVERHEAD;
 }
 
 // ---------------------------------------------------------------------------
@@ -184,6 +202,9 @@ export const CAPABILITY_ACTIONS = Object.freeze([
 ] as const);
 export type CapabilityAction = typeof CAPABILITY_ACTIONS[number];
 
+/** Most entries in a capability's `subjects`; a longer list is malformed. Bounds the work of a decision. */
+export const MAX_CAPABILITY_SUBJECTS = 10_000;
+
 /**
  * A scoped grant held by exactly one actor. The authorizer only honors a
  * capability that is canonically equal to one in its configured grant list.
@@ -195,7 +216,7 @@ export interface Capability {
   readonly actions: readonly CapabilityAction[];
   /** "*" or a nonempty list of record types the actions may touch. */
   readonly recordTypes: "*" | readonly RecordType[];
-  /** Optional nonempty allow-list of subjects; absent means any subject of an allowed type. */
+  /** Optional allow-list of 1..MAX_CAPABILITY_SUBJECTS subjects; absent means any subject of an allowed type. */
   readonly subjects?: readonly SubjectId[];
   /** Inclusive start and exclusive end of validity, ISO instants. */
   readonly notBefore?: string;
@@ -317,6 +338,7 @@ export interface StoredRevision {
   readonly recordType: RecordType;
   readonly subjectId: SubjectId;
   readonly revisionId: RevisionId;
+  /** previousRevisionOf(record): the subject's head just before this row, or null for its first. */
   readonly previousRevisionId: RevisionId | null;
   readonly operationRef: OperationRef;
   /** sha256Hex of canonicalize(record). */
@@ -596,6 +618,6 @@ export interface ArchiveApi {
   readArchive(archive: Archive, limits?: Partial<Limits>): ArchiveContents;
   /** Writes manifest.json and the data files into an existing empty directory. */
   writeArchiveDir(dir: string, archive: Archive): Promise<void>;
-  /** Reads exactly the four files back as strings. */
+  /** Reads exactly the four files back as strings; invalid UTF-8 throws "archive-invalid" and a BOM is kept. */
   readArchiveDir(dir: string): Promise<Archive>;
 }
