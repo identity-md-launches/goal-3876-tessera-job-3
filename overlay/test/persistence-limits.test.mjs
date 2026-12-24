@@ -250,9 +250,15 @@ test("JSON text depth ignores brackets in strings and stops before a parser woul
     assert.throws(() => checkJsonText(text, CAP, 1), exceeds("maxDepth", 1));
   }
   checkJsonText("[[],[],{},[]]", CAP, 2);
+  // Job 2's decoder recurses once per level. Text this deep is refused here without parsing it; the
+  // decoder is deliberately not run on it, since overflowing a stack is not safe to do on every host.
   const deep = "[".repeat(100_000) + "]".repeat(100_000);
-  assert.throws(() => decodeRecordJson(deep), RangeError, "the decoder this protects overflows its stack");
   assert.throws(() => checkJsonText(deep, CAP, DEPTH), exceeds("maxDepth", DEPTH));
+  assert.throws(() => checkJsonText(Buffer.from(deep), CAP, DEPTH), exceeds("maxDepth", DEPTH));
+  // What passes the default depth check is decoded without trouble.
+  const allowed = "[".repeat(DEPTH) + "]".repeat(DEPTH);
+  checkJsonText(allowed, CAP, DEPTH);
+  assert.deepEqual(decodeRecordJson(allowed), JSON.parse(allowed));
 });
 
 test("record sets are bounded before Job 2 validates and sorts them", () => {
