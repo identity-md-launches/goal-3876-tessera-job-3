@@ -7,7 +7,7 @@
  * published only when its callback resolves; a published state is never
  * mutated again, which is what gives readers their snapshot. Nothing is durable.
  */
-import { createHash } from "node:crypto";
+import { canonicalDigest, canonicalize } from "./jcs.js";
 import {
   MAX_PAGE,
   PersistenceError,
@@ -46,30 +46,11 @@ const copyState = (state: State): State => ({
 
 const integrity = (message: string): PersistenceError => new PersistenceError("integrity", message);
 
-// RFC 8785 for plain JSON data, private to this store so it stands alone. For
-// such data JSON.stringify already formats strings and numbers as the RFC asks;
-// only the member order has to be imposed.
-function canonicalText(value: unknown): string {
-  if (value === null || typeof value === "boolean") return String(value);
-  if (typeof value === "number" && Number.isFinite(value)) return JSON.stringify(value);
-  if (typeof value === "string" && !/\p{Surrogate}/u.test(value)) return JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + Array.from(value, canonicalText).join(",") + "]";
-  if (typeof value === "object") {
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype === Object.prototype || prototype === null) {
-      const object = value as Record<string, unknown>;
-      return "{" + Object.keys(object).sort()
-        .map((name) => canonicalText(name) + ":" + canonicalText(object[name])).join(",") + "}";
-    }
-  }
-  throw integrity("stored data must be JSON");
-}
-
 /** The stored text of a row and a private parsed copy of it, the only form that is checked. */
 function encode<T>(row: T): { text: string; copy: T } {
   let text: string;
   try {
-    text = canonicalText(row);
+    text = canonicalize(row);
   } catch {
     throw integrity("stored data must be JSON");
   }
@@ -139,8 +120,7 @@ function appendRevision(s: State, row: StoredRevision): void {
   if (copy.sequence !== s.revisions.length + 1) throw integrity("revision sequence is not contiguous");
   if (typeof copy.revisionId !== "string" || typeof copy.subjectId !== "string") throw integrity("revision row has no ids");
   if (s.revisionIds.has(copy.revisionId)) throw integrity("revision id is already stored");
-  if (copy.record === undefined
-    || copy.sha256 !== createHash("sha256").update(canonicalText(copy.record), "utf8").digest("hex")) {
+  if (copy.record === undefined || copy.sha256 !== canonicalDigest(copy.record)) {
     throw integrity("revision digest does not match its record");
   }
   s.revisionIds.set(copy.revisionId, s.revisions.length);

@@ -1,7 +1,7 @@
 /**
  * Persistence module contract (Job 3): the shared types, constants and module
  * API shapes that jcs, limits, authz, memory-store, postgres, operations and
- * export implement. Behavior and exact rules: PLAN.md in the overlay repository.
+ * export implement. Usage and behavior: docs/persistence/README.md.
  *
  * This file holds no I/O and no business logic beyond the small pure helpers
  * every module needs to agree on (subject identity, status of an error code).
@@ -83,9 +83,8 @@ export const ISO_INSTANT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z
 // ---------------------------------------------------------------------------
 
 /**
- * Every result an operation can report. Only `succeeded` is stored under an
- * operation reference; every other status leaves records, ledger and history
- * exactly as they were.
+ * Every result an operation can report. Only successful writes create ledger entries.
+ * A pending or timed-out call may still finish and commit.
  * - succeeded:   committed atomically; replays return the stored receipt.
  * - pending:     the same reference and request is executing now in this process.
  * - partial:     an integrity check found an operation whose effects are incomplete.
@@ -206,8 +205,8 @@ export type CapabilityAction = typeof CAPABILITY_ACTIONS[number];
 export const MAX_CAPABILITY_SUBJECTS = 10_000;
 
 /**
- * A scoped grant held by exactly one actor. The authorizer only honors a
- * capability that is canonically equal to one in its configured grant list.
+ * A scoped grant held by exactly one actor. The default authorizer requires
+ * the original configured object with its grant fields unchanged.
  */
 export interface Capability {
   readonly id: CapabilityId;
@@ -560,7 +559,7 @@ export interface LimitsApi {
 
 /** authz.ts */
 export interface AuthzApi {
-  /** Validates and freezes the grant list; throws TypeError for a malformed grant or duplicate id. */
+  /** Validates grants and freezes private copies; throws TypeError for a malformed grant or duplicate id. */
   createAuthorizer(grants: Grants): Authorizer;
 }
 
