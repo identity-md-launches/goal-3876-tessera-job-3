@@ -3,6 +3,7 @@
  * guards (parsing, copying, canonicalization, validation, Job 2's sort) and stops
  * at the limit. Usage and defaults: docs/persistence/limits.md.
  */
+import { types } from "node:util";
 import { PersistenceError, type LimitName, type Limits } from "./contracts.js";
 
 /** The shared limits plus the size of one record set handed to Job 2's `validateRecordSet`. */
@@ -49,6 +50,7 @@ export function measureCanonicalBytes(value: unknown, cap: number, maxDepth: num
   let current = value;
   for (;;) {
     if (typeof current === "object" && current !== null) {
+      if (types.isProxy(current) && !Array.isArray(current)) throw notJson("a proxy");
       if (ancestors.has(current)) throw notJson("a cyclic structure");
       if (open.length >= maxDepth) throw limitExceeded("maxDepth", maxDepth, maxDepth + 1);
       let names: string[] | null = null;
@@ -64,6 +66,7 @@ export function measureCanonicalBytes(value: unknown, cap: number, maxDepth: num
       // Each value still to come takes at least one byte and each name its two quotes,
       // so a huge or sparse container ends here.
       if (total + (names === null ? length : 3 * length) > cap) return cap + 1;
+      if (types.isProxy(current)) throw notJson("a proxy");
       ancestors.add(current);
       open.push({ container: current, names, length, next: 0 });
     } else {
@@ -131,7 +134,7 @@ export function checkWriteRequest(request: unknown, limits: Limits): void {
   }
   const bytes = measureCanonicalBytes(request, limits.maxRequestBytes, limits.maxDepth);
   if (bytes > limits.maxRequestBytes) throw limitExceeded("maxRequestBytes", limits.maxRequestBytes, bytes);
-  for (const record of records) checkRecordSize(record, limits);
+  for (let i = 0; i < records.length; i++) checkRecordSize(ownValue(records, i), limits);
 }
 
 /** The record's canonical size in bytes, at most `maxRecordBytes`. */

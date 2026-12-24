@@ -235,6 +235,7 @@ export function createArchiveService(options: ArchiveOptions): ArchiveService {
         authorize(actor, capability, "archive.import");
         const { manifest, revisions, operations, events } = readArchive(archive, limits);
         await store.transact(async tx => {
+          authorize(actor, capability, "archive.import");
           const counts = await tx.counts();
           if (Object.values(counts).some(n => n !== 0)) {
             throw new PersistenceError("store-not-empty", "Restore requires an empty store");

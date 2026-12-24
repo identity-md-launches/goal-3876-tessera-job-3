@@ -47,7 +47,12 @@ Pass the original, unchanged grant object. A copied object or a grant sent as
 JSON is denied. Grants default to no access when absent. Scope each grant by
 actor, actions, record types, optional subject list and optional UTC instants
 `notBefore` (inclusive) and `expiresAt` (exclusive). Reconfigure grants on
-restart. Every target must be authorized, including on replay. The history
+restart. Every target must be authorized, including on replay. Writes and restores
+check grants again when the serialized transaction starts, including on retries.
+For writes this second check supplies the event timestamp. Use plain JSON data
+for requests. Dynamic proxies are rejected during size checks.
+
+The history
 contains actor and grant IDs, target identifiers, operation reference, event
 type, time, outcome and optional evidence URI. Keep identifiers and evidence
 references free of secrets, signed links and personal data.
@@ -64,7 +69,9 @@ An identical in-flight request on the same service returns `pending`. A
 `timeout` (default 30 seconds, also used for abort) ends the wait and can
 still be followed by a commit. Use `status(ref)` and retry with the same
 reference. `unknown` means no visible receipt or local pending work.
-`partial` signals missing stored effects and warrants investigation.
+`partial` signals missing or inconsistent stored effects and warrants investigation.
+Status and replay read the operation's records and events to verify the receipt
+and recompute the request digest. Their cost scales with the original batch.
 `invalid`, `denied`, `unavailable` and `failed` distinguish input, permission,
 storage availability and execution errors. Inspect `error.code` on a
 non-successful write. Snapshot and status reads can throw `PersistenceError`.

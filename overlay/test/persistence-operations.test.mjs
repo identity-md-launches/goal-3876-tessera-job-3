@@ -214,3 +214,56 @@ test("matching predecessor cannot change a subject's type, and changes have no p
   assert.equal((await write(api, revise)).error.code, "invalid-request");
   assert.equal((await counts(store)).events, 2);
 });
+
+test("grant expiry while queued prevents publication", async () => {
+  const store = createMemoryStore();
+  const expiring = { ...grant, expiresAt: "2026-01-02T03:04:06.000Z" };
+  let now = clock();
+  const api = createOperations({
+    store: { ...store, transact(fn) { now = expiring.expiresAt; return store.transact(fn); } },
+    authorizer: createAuthorizer([expiring]), clock: () => now,
+  });
+  assert.equal((await api.write(actor, expiring, create)).status, "denied");
+  assert.equal((await counts(store)).revisions, 0);
+});
+
+test("size preflight rejects dynamic data and never calls request iterators", async () => {
+  const store = createMemoryStore();
+  const api = service(store, { maxRecordBytes: canonicalBytes(first).length });
+  let calls = 0;
+  const dynamic = new Proxy(first, {
+    get(target, key) { calls++; return target[key]; },
+  });
+  const records = [first];
+  records[Symbol.iterator] = function* () { calls++; };
+  for (const list of [[dynamic], records]) {
+    assert.equal((await write(api, { ...create, records: list })).error.code, "invalid-request");
+  }
+  assert.equal(calls, 0);
+  assert.equal((await counts(store)).revisions, 0);
+});
+
+test("status and ambiguous commit reconciliation require consistent events and record bytes", async () => {
+  for (const change of [{ actorId: "another" }, { evidenceRef: "urn:other" },
+    { at: "2026-01-01T00:00:00.000Z" }, { outcome: "failed" }, null]) {
+    const store = createMemoryStore();
+    const api = service({ ...store,
+      async transact(fn) {
+        await store.transact(fn);
+        throw new PersistenceError("unavailable", "Lost acknowledgement");
+      },
+      read: fn => store.read(reader => fn({
+        ...reader,
+        async listEvents(...args) {
+          return (await reader.listEvents(...args)).map(event => ({ ...event, ...change }));
+        },
+        async listRevisions(...args) {
+          return (await reader.listRevisions(...args)).map(row => change ? row : { ...row, record: second });
+        },
+      })),
+    });
+    assert.equal((await write(api, create)).status, "partial");
+    assert.equal((await api.status("begin")).status, "partial");
+    assert.equal((await counts(store)).events, 1);
+  }
+});

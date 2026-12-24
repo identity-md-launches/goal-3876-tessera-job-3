@@ -333,3 +333,16 @@ if (existsSync(new URL("../dist/persistence/postgres/index.js", import.meta.url)
     assert.deepEqual(await dump(target), archive);
   });
 }
+
+test("archive: expired restore authority is checked again inside the transaction", async () => {
+  const store = createMemoryStore();
+  const expiring = { ...grant, expiresAt: "2026-03-01T10:00:01.000Z" };
+  let now = clock();
+  const api = createArchiveService({
+    store: { ...store, transact(fn) { now = expiring.expiresAt; return store.transact(fn); } },
+    authorizer: createAuthorizer([expiring]), clock: () => now,
+  });
+  const result = await api.importArchive(actor, expiring, await dump(await seed()));
+  assert.equal(result.status, "denied");
+  assert.deepEqual(await counts(store), empty);
+});

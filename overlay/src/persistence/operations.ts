@@ -3,8 +3,8 @@ import {
   EVIDENCE_REF_MAX_LENGTH, EVIDENCE_REF_PATTERN, HISTORY_EVENT_TYPE, MAX_PAGE,
   OPERATION_ACTION, OPERATION_REF_PATTERN, OPERATION_TYPES, PersistenceError,
   previousRevisionOf, subjectIdOf,
-  type ActorId, type Clock, type LedgerEntry, type OperationLookup, type OperationReceipt,
-  type OperationResult, type OperationsOptions, type OperationsService, type RevisionRef,
+  type ActorId, type CanonicalRecord, type LedgerEntry, type OperationLookup, type OperationReceipt,
+  type OperationResult, type OperationsOptions, type OperationsService, type RevisionId, type RevisionRef,
   type Store, type StoreReader, type StoreTransaction, type WriteRequest,
 } from "./contracts.js";
 import { canonicalDigest, canonicalize } from "./jcs.js";
@@ -84,16 +84,37 @@ async function verified(reader: StoreReader, entry: LedgerEntry): Promise<Operat
   const { sequence: _, ...receipt } = entry;
   const { revisions, events, operationRef } = receipt;
   if (!revisions.length || events.last - events.first + 1 !== revisions.length) throw incomplete();
+  const records: CanonicalRecord[] = [];
+  const expectedHeads: Record<string, RevisionId | null> = Object.create(null);
+  let evidenceRef: string | null = null;
   for (let i = 0; i < revisions.length; i += MAX_PAGE) {
     const batch = revisions.slice(i, i + MAX_PAGE);
     const ids = await reader.existingRevisions(batch.map(r => r.revisionId));
     const page = await reader.listEvents(events.first + i - 1, batch.length);
-    if (page.length !== batch.length || batch.some(({ revisionId }, j) =>
-      !ids.has(revisionId) || page[j].sequence !== events.first + i + j
-      || page[j].operationRef !== operationRef || page[j].target.revisionId !== revisionId)) {
-      throw incomplete();
+    const rows = await reader.listRevisions(events.first + i - 1, batch.length);
+    if (page.length !== batch.length || rows.length !== batch.length) throw incomplete();
+    for (const [j, target] of batch.entries()) {
+      const row = rows[j];
+      const sequence = events.first + i + j;
+      if (sequence === events.first) evidenceRef = page[j].evidenceRef;
+      const expected = {
+        sequence, operationRef, target, actorId: receipt.actorId, capabilityId: receipt.capabilityId,
+        at: receipt.committedAt, type: HISTORY_EVENT_TYPE[receipt.type], outcome: "succeeded", evidenceRef,
+      };
+      if (!ids.has(target.revisionId) || row.sequence !== sequence || row.operationRef !== operationRef
+        || row.revisionId !== target.revisionId || row.subjectId !== target.subjectId
+        || row.recordType !== target.recordType || row.previousRevisionId !== target.previousRevisionId
+        || row.sha256 !== canonicalDigest(row.record) || canonicalize(page[j]) !== canonicalize(expected)) {
+        throw incomplete();
+      }
+      records.push(row.record);
+      expectedHeads[target.subjectId] = target.previousRevisionId;
     }
   }
+  // Bind even a consistent change to every event's evidence to the original request.
+  if (receipt.requestDigest !== requestDigest(receipt.actorId, {
+    operationRef, type: receipt.type, records, expectedHeads, evidenceRef,
+  })) throw incomplete();
   return receipt;
 }
 
@@ -105,7 +126,7 @@ async function replay(reader: StoreReader, entry: LedgerEntry, digest: string): 
 
 async function apply(tx: StoreTransaction, request: WriteRequest,
   identity: Pick<OperationReceipt, "actorId" | "capabilityId" | "requestDigest" | "revisions">,
-  clock: Clock): Promise<OperationResult> {
+  committedAt: string): Promise<OperationResult> {
   const { operationRef, type, records } = request;
   const { revisions, actorId, capabilityId } = identity;
   const entry = await tx.operation(operationRef);
@@ -125,7 +146,6 @@ async function apply(tx: StoreTransaction, request: WriteRequest,
   }
 
   const counts = await tx.counts();
-  const committedAt = clock();
   const events = { first: counts.events + 1, last: counts.events + records.length };
   const receipt = { ...identity, operationRef, type, committedAt, events };
   await tx.appendRevisions(records.map((record, i) => ({
@@ -199,14 +219,17 @@ export function createOperations({ store, authorizer, limits: overrides,
         checkWriteRequest(input, limits);
         const request: WriteRequest = JSON.parse(canonicalize(input));
         const revisions = validate(request, ref);
-        const decision = authorizer.authorize({
-          actor, capability, action: OPERATION_ACTION[request.type], at: clock(),
-          targets: revisions.map(({ recordType, subjectId }) => ({ recordType, subjectId })),
-        });
-        if (!decision.allowed) {
-          throw new PersistenceError("denied", "Write denied", { reason: decision.reason });
+        function authorize(at: string) {
+          const decision = authorizer.authorize({
+            actor, capability, action: OPERATION_ACTION[request.type], at,
+            targets: revisions.map(({ recordType, subjectId }) => ({ recordType, subjectId })),
+          });
+          if (!decision.allowed) {
+            throw new PersistenceError("denied", "Write denied", { reason: decision.reason });
+          }
+          return decision;
         }
-        const { actorId, capabilityId } = decision;
+        const { actorId, capabilityId } = authorize(clock());
         const digest = requestDigest(actorId, request);
         const active = pending.get(ref);
         if (active !== undefined) {
@@ -216,8 +239,15 @@ export function createOperations({ store, authorizer, limits: overrides,
         const ms = options.timeoutMs ?? timeoutMs;
         const signal = options.signal;
         pending.set(ref, digest);
-        const work = commit(store, ref, digest, tx => apply(tx, request,
-          { actorId, capabilityId, revisions, requestDigest: digest }, clock))
+        const work = commit(store, ref, digest, tx => {
+          // A queued writer or serialization retry may outlive its grant.
+          const at = clock();
+          const current = authorize(at);
+          if (current.actorId !== actorId || current.capabilityId !== capabilityId) {
+            throw new PersistenceError("denied", "Write identity changed");
+          }
+          return apply(tx, request, { actorId, capabilityId, revisions, requestDigest: digest }, at);
+        })
           .finally(() => pending.delete(request.operationRef));
         return await waitForResult(work, ref, ms, signal);
       } catch (error) {
